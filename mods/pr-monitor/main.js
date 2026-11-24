@@ -1,9 +1,9 @@
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, Popup, HoverCard } from "gpui-base";
 import { exec, theme, shared, setShared, appHome, checking } from "herdr";
 
 const searches = ["is:pr is:open -is:draft review-requested:@me", "is:pr is:open author:@me", "is:pr is:open -is:draft reviewed-by:@me -author:@me"];
-const query = q => `{ viewer { login } search(query: ${JSON.stringify(q)}, type: ISSUE, first: 50) { nodes { ... on PullRequest { id number title url isDraft updatedAt headRefName headRepository { nameWithOwner } repository { nameWithOwner } author { login avatarUrl(size: 64) } reviewRequests(first: 100) { nodes { requestedReviewer { __typename ... on User { login avatarUrl(size: 64) } ... on Team { slug name avatarUrl(size: 64) } } } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } reviewDecision mergeStateStatus stack { size } stackEntry { position } additions deletions changedFiles files(first: 100) { nodes { path additions deletions } pageInfo { hasNextPage endCursor } } reviews(last: 100) { nodes { state submittedAt author { __typename login avatarUrl(size: 64) } } } } } } }`;
+const query = q => `{ viewer { login } search(query: ${JSON.stringify(q)}, type: ISSUE, first: 50) { nodes { ... on PullRequest { id number title url isDraft updatedAt headRefName headRepository { nameWithOwner } repository { nameWithOwner } author { login avatarUrl(size: 64) } reviewRequests(first: 100) { nodes { requestedReviewer { __typename ... on User { login avatarUrl(size: 64) } ... on Team { slug name avatarUrl(size: 64) } } } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } reviewDecision mergeStateStatus stack { id size entries(first: 100) { nodes { position pullRequest { id number title url state isDraft } } pageInfo { hasNextPage } } } stackEntry { position } additions deletions changedFiles files(first: 100) { nodes { path additions deletions } pageInfo { hasNextPage endCursor } } reviews(last: 100) { nodes { state submittedAt author { __typename login avatarUrl(size: 64) } } } } } } }`;
 
 function approved(pr) {
   const latest = new Map();
@@ -27,6 +27,15 @@ function group([requested, authored, reviewed]) {
   }
   const seen = new Set(sections["Needs my review"].map(pr => pr.id));
   for (const pr of [...reviewed, ...requested.filter(changed)]) if (!seen.has(pr.id)) { seen.add(pr.id); sections.Reviewed.push(pr); }
+  for (const name of Object.keys(sections)) {
+    const groups = new Map();
+    for (const pr of sections[name]) {
+      const key = pr.stack?.id ?? pr.id;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(pr);
+    }
+    sections[name] = [...groups.values()].flatMap(prs => prs.sort((a, b) => (a.stackEntry?.position ?? 0) - (b.stackEntry?.position ?? 0)));
+  }
   return sections;
 }
 function category(path) {
@@ -204,7 +213,7 @@ export default class PRMonitor extends View {
   }
   actionMenu(pr, t) {
     const button = (id, label, fn) => div().id(id).px(8).py(5).rounded(5).text_size(12).hover(s => s.bg(t.hover)).on_click((e, cx) => { cx.stop_propagation(); fn(cx); }).child(label);
-    return v_flex().p(6).gap(2).rounded(6).border_1().border_color(t.border).bg(t.background)
+    return v_flex().id(`menu-${pr.id}`).on_mouse_down_out((_e, cx) => { this.menu = null; cx.notify(); }).p(6).gap(2).rounded(6).border_1().border_color(t.border).bg(t.popover)
       .when(Boolean(pr.viewerLogin && pr.author?.login === pr.viewerLogin), el => el.child(button(`draft-${pr.id}`, pr.isDraft ? "Mark ready for review" : "Convert to draft", cx => this.action(pr, ["pr", "ready", String(pr.number), "--repo", pr.repository.nameWithOwner, ...(pr.isDraft ? [] : ["--undo"])], cx))))
       .children((pr.reviewRequests?.nodes?.length ? [] : this.groups).map((g, i) => button(`review-${pr.id}-${i}`, `Request ${g.name}`, cx => this.requestGroup(pr, g, cx))))
       .when(!pr.reviewRequests?.nodes?.length && !this.groups.length, el => el.child(button(`setup-groups-${pr.id}`, "Set up reviewer groups…", cx => { this.menu = null; this.editing = true; cx.notify(); })))
@@ -235,7 +244,7 @@ export default class PRMonitor extends View {
         .children(Object.entries(this.sections ?? {}).filter(([, prs]) => prs.length).map(([name, prs]) => v_flex().gap(2)
           .child(h_flex().id(`section-${name}`).px(4).py(5).items_center().justify_between().rounded(5).hover(s => s.bg(t.hover)).on_click((_e, cx) => { if (this.folded.has(name)) this.folded.delete(name); else this.folded.add(name); cx.notify(); })
             .child(h_flex().items_center().gap(6).child(svg(`mods/workspace-chrome/chevron-${this.folded.has(name) ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.muted)).child(svg(`mods/pr-monitor/${sectionIcons[name]}-16.svg`).size(14).flex_none().text_color(sectionColors[name] ?? t.muted)).child(div().font_semibold().text_size(13).child(name))).child(div().text_size(11).text_color(sectionColors[name] ?? t.muted).child(String(prs.length))))
-          .when(!this.folded.has(name), el => el.children(prs.map(pr => v_flex().id(pr.id).px(8).py(6).gap(3).rounded(5).border_l(3).border_color(statusColor(pr, t)).hover(s => s.bg(t.hover)).on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); if (!pr.viewerLogin || pr.author?.login !== pr.viewerLogin) return; this.menu = this.menu === pr.id ? null : pr.id; cx.notify(); }).on_click((_e, cx) => { cx.open_url(shared("pr-monitor.destination") === "linear" ? pr.url.replace(/^https:\/\/github\.com\//, "https://linear.review/") : pr.url); })
+          .when(!this.folded.has(name), el => el.children(prs.map(pr => v_flex().id(pr.id).relative().px(8).py(6).gap(3).rounded(5).border_l(3).border_color(statusColor(pr, t)).hover(s => s.bg(t.hover)).on_mouse_down("right", (e, cx) => { cx.stop_propagation(); if (!pr.viewerLogin || pr.author?.login !== pr.viewerLogin) return; this.menu = pr.id; this.menuPosition = e.local_position ?? { x: 0, y: 0 }; cx.notify(); }).on_click((_e, cx) => { cx.open_url(shared("pr-monitor.destination") === "linear" ? pr.url.replace(/^https:\/\/github\.com\//, "https://linear.review/") : pr.url); })
             .child(h_flex().gap(8).items_center()
               .when(Boolean(pr.author?.avatarUrl), el => el.child(avatar(pr.author, 28)))
               .child(div().flex_1().min_w(0).text_size(12).child(pr.title))
@@ -247,10 +256,14 @@ export default class PRMonitor extends View {
                 .child(div().flex_none().text_color(t.blocked).child(this.showTotal ? `−${pr.deletions}` : pr.implementation ? `−${pr.implementation.del}` : pr.implementationError ? "—" : "…"))
                 .when(!this.showTotal && pr.implementation?.excluded, el => el.child(div().flex_none().text_color(t.muted).child("*")))
                 .child(h_flex().flex_none().items_center().gap(3).child(svg("mods/files/file.svg").size(12).flex_none()).child(div().child(String(pr.changedFiles))))
-                .when(Boolean(pr.stack && pr.stackEntry), el => el.child(h_flex().flex_none().items_center().gap(3).text_color(t.muted).tooltip("Position in GitHub stack").child(svg("mods/pr-monitor/stack.svg").size(12).flex_none()).child(div().child(`${pr.stackEntry.position}/${pr.stack.size}`)))))
+                .when(Boolean(pr.stack && pr.stackEntry), el => el.child(HoverCard.new(`stack-${pr.id}`).open_delay(250)
+                  .trigger(h_flex().flex_none().items_center().gap(3).text_color(t.muted).child(svg("mods/pr-monitor/stack.svg").size(12).flex_none()).child(div().child(`${pr.stackEntry.position}/${pr.stack.size}`)))
+                  .content(v_flex().p(8).gap(4).rounded(6).border_1().border_color(t.border).bg(t.popover)
+                    .children([...(pr.stack.entries?.nodes ?? [])].sort((a, b) => a.position - b.position).filter(entry => entry.pullRequest).map(entry => h_flex().gap(6).text_size(12).text_color(entry.pullRequest.id === pr.id ? t.foreground : t.muted).child(div().child(`${entry.position}.`)).child(svg(`mods/pr-monitor/${entry.pullRequest.state === "OPEN" ? entry.pullRequest.isDraft ? "git-pull-request-draft" : "git-pull-request" : "issue-closed"}-16.svg`).size(14).flex_none().text_color(entry.pullRequest.state === "MERGED" ? "#b392f0" : entry.pullRequest.state === "CLOSED" ? "#ff5f57" : entry.pullRequest.isDraft ? t.muted : "#34d058").tooltip(entry.pullRequest.state === "OPEN" && entry.pullRequest.isDraft ? "Draft" : entry.pullRequest.state.toLowerCase())).child(div().child(`#${entry.pullRequest.number} ${entry.pullRequest.title}`))))
+                    .when(Boolean(pr.stack.entries?.pageInfo?.hasNextPage), el => el.child(div().text_size(11).text_color(t.muted).child("Additional PRs not shown")))))))
               .when(pr.mergeStateStatus === "DIRTY", el => el.child(svg("mods/pr-monitor/alert-16.svg").size(14).flex_none().text_color(t.blocked).tooltip("Merge conflict")))
               .when(Boolean(checks(pr)), el => el.child(svg("mods/pr-monitor/beaker-16.svg").size(14).flex_none().text_color(checks(pr).color).tooltip(checks(pr).label)))
               .when(reviewers(pr).length > 0, el => el.child(avatarGroup(reviewers(pr), t))))
-            .when(this.menu === pr.id && !this.busy, el => el.child(this.actionMenu(pr, t)))))))));
+            .when(this.menu === pr.id && !this.busy, el => el.child(Popup.new(`popup-${pr.id}`, div().size(1)).absolute().left(this.menuPosition.x).top(this.menuPosition.y).anchor("top_left").content(this.actionMenu(pr, t))))))))));
   }
 }
