@@ -50,12 +50,12 @@ export default class JjLog extends View {
   refreshPrs(cx) {
     cx.spawn(async cx => {
       try {
-        const query = `{ search(query: "is:pr is:open author:@me", type: ISSUE, first: 100) { nodes { ... on PullRequest { number url headRefName headRepository { nameWithOwner } } } } }`;
+        const query = `{ open: search(query: "is:pr is:open author:@me", type: ISSUE, first: 100) { nodes { ... on PullRequest { number url headRefName headRefOid headRepository { nameWithOwner } state } } } merged: search(query: "is:pr is:merged author:@me sort:updated-desc", type: ISSUE, first: 100) { nodes { ... on PullRequest { number url headRefName headRefOid headRepository { nameWithOwner } state } } } }`;
         const result = await exec("gh", ["api", "graphql", "-f", `query=${query}`], { timeout: 30000 });
         if (result.code !== 0) return;
         const data = JSON.parse(result.stdout);
-        if (data.errors?.length || !data.data?.search?.nodes) return;
-        this.prs = data.data.search.nodes.filter(pr => pr.headRepository?.nameWithOwner && pr.headRefName).map(pr => ({ repo: pr.headRepository.nameWithOwner.toLowerCase(), branch: pr.headRefName, number: pr.number, url: pr.url }));
+        if (data.errors?.length || !data.data?.open?.nodes || !data.data?.merged?.nodes) return;
+        this.prs = [...data.data.open.nodes, ...data.data.merged.nodes].filter(pr => pr.headRepository?.nameWithOwner && pr.headRefName).map(pr => ({ repo: pr.headRepository.nameWithOwner.toLowerCase(), branch: pr.headRefName, commit: pr.headRefOid, state: pr.state, number: pr.number, url: pr.url }));
         cx.notify();
       } catch { /* Keep the last known PR links if GitHub is unavailable. */ }
     });
@@ -129,7 +129,7 @@ export default class JjLog extends View {
     const prs = [...(this.prs ?? []), ...(shared("pr-monitor.branches") ?? [])].filter((pr, i, all) => all.findIndex(other => other.url === pr.url) === i);
     const byChange = new Map();
     for (const change of this.changes) {
-      const matches = prs.filter(pr => this.repositories.includes(pr.repo) && change.bookmarks.includes(pr.branch));
+      const matches = prs.filter(pr => this.repositories.includes(pr.repo) && (change.bookmarks.includes(pr.branch) || (pr.state === "MERGED" && change.commit === pr.commit)));
       if (matches.length) byChange.set(change.change, matches);
     }
     return v_flex().id("jj-log").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground)
@@ -150,7 +150,7 @@ export default class JjLog extends View {
               return div().id(`span-${i}-${n}`).whitespace_nowrap().text_color(typeof span.color === "number" ? ansiColor(span.color, t) : span.color || (span.dim ? t.dim : t.foreground)).when(span.bold, e => e.font_bold()).when(Boolean(idPart), e => e.cursor_pointer().tooltip("Edit this change").on_hover((on, cx) => { this.hoveredChange = on ? change.commit : null; cx.notify(); }).when(this.hoveredChange === change.commit, e => e.underline()).on_click((_e, cx) => { cx.stop_propagation(); this.edit(change, cx); })).child(span.text);
             }) : [div().child(" ")])
             .when(Boolean(change?.mine), el => el.child(div().ml(8).text_color(t.ansi2).child(`+${add}`)).child(div().ml(5).text_color(t.blocked).child(`−${del}`)).when(!shared("changes.showTotal") && files.length !== filtered.length, el => el.child(div().ml(4).text_color(t.muted).child("*"))))
-            .children((byChange.get(change?.change) ?? []).map(pr => div().id(`pr-${i}-${pr.number}`).ml(8).px(5).rounded(4).border_1().border_color(t.accent).text_color(t.accent).cursor_pointer().hover(s => s.bg(t.hover)).tooltip(`Open pull request in ${shared("pr-monitor.destination") === "linear" ? "Linear" : "GitHub"}`).on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(shared("pr-monitor.destination") === "linear" ? pr.url.replace(/^https:\/\/github\.com\//, "https://linear.review/") : pr.url); }).child(`#${pr.number}`)));
+            .children((byChange.get(change?.change) ?? []).map(pr => div().id(`pr-${i}-${pr.number}`).ml(8).px(5).rounded(4).border_1().border_color(t.accent).text_color(t.accent).cursor_pointer().hover(s => s.bg(t.hover)).tooltip(`Open pull request in ${shared("pr-monitor.destination") === "linear" ? "Linear" : "GitHub"}`).on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(shared("pr-monitor.destination") === "linear" ? pr.url.replace(/^https:\/\/github\.com\//, "https://linear.review/") : pr.url); }).child(`#${pr.number}${pr.state === "MERGED" ? " merged" : ""}`)));
         })));
   }
 }
