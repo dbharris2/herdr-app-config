@@ -193,6 +193,13 @@
                       "content": {
                         "mod": "pr-monitor"
                       }
+                    },
+                    {
+                      "id": "file-badges",
+                      "type": "block",
+                      "content": {
+                        "mod": "file-badges"
+                      }
                     }
                   ],
                   "active": "files"
@@ -211,13 +218,36 @@
         },
         {
           "id": "status",
-          "type": "block",
-          "content": {
-            "mod": "calendar",
-            "props": {
-              "status": true
+          "type": "row",
+          "resizable": false,
+          "children": [
+            {
+              "id": "status-main",
+              "type": "block",
+              "content": {
+                "mod": "calendar",
+                "props": {
+                  "status": true
+                }
+              },
+              "size": {
+                "weight": 1
+              }
+            },
+            {
+              "id": "status-badges",
+              "type": "block",
+              "content": {
+                "mod": "file-badges",
+                "props": {
+                  "status": true
+                }
+              },
+              "size": {
+                "px": 220
+              }
             }
-          },
+          ],
           "size": {
             "px": 28
           }

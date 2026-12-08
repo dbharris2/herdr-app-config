@@ -494,6 +494,10 @@ export default class Agents extends View {
         })
         .when(Boolean(repoIcon), el => el.child(image(repoIcon).size(18).flex_none().rounded(4)))
         .child(div().truncate().text_color(t[g.status] ?? t.dim).child(g.label))
+        .children((!on && root ? (shared("file-badges.found")?.found ?? []).filter(f => f.root === root) : []).map(f =>
+          div().id(`fb-${g.id}-${f.label}`).flex_none().px(5).rounded(4).text_size(10).font_semibold()
+            .bg(f.live ? "#ffab40" : t.raised).text_color(f.live ? "#1a1a1a" : t.muted)
+            .tooltip(f.live ? `${f.path} · in use by ${f.container}` : `${f.path} · not in use`).child(f.label)))
         .when(byPriority || !open, (el) => el.child(div().text_color(t.dim).child(String(g.members.length))))
         .child(div().flex_1())
         .when(Boolean(folder), el => el.child(div().min_w(0).truncate().text_right().text_color(t.dim).tooltip(cwd).child(folder)))
