@@ -12,8 +12,9 @@ export default class WorkspaceStatus extends View {
   }
 
   refresh(cx) {
-    if (this.loading) return;
-    this.loading = true;
+    // A load a mod reload stranded never clears the flag; past the exec timeout, start over.
+    if (this.loading && Date.now() - this.loadingAt < 70000) return;
+    this.loading = true; this.loadingAt = Date.now();
     cx.spawn(async cx => {
       try {
         this.events = (await agenda()).events || [];

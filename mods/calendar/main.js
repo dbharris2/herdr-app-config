@@ -68,8 +68,9 @@ export default class Calendar extends View {
     cx.timer.every(60000, cx => cx.notify());
   }
   refresh(cx, force = false) {
-    if (this.loading) return;
-    this.loading = true;
+    // A load a mod reload stranded never clears the flag; past the exec timeout, start over.
+    if (this.loading && Date.now() - this.loadingAt < 70000) return;
+    this.loading = true; this.loadingAt = Date.now();
     cx.spawn(async cx => {
       try {
         const data = await agenda(force); this.linked = !data.needsLink; this.events = data.events || []; this.error = null;

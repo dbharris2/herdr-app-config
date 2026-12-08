@@ -1,10 +1,14 @@
 import { appHome, exec } from "herdr";
 
 // Shared by the panel and status copies of this mod; never persisted.
-let cached = null, fetchedAt = 0, pending = null, generation = 0;
+let cached = null, fetchedAt = 0, pending = null, pendingAt = 0, generation = 0;
+// A fetch can't take longer than the exec timeout. Older ones were stranded by a
+// mod reload (this module's state outlives the copies that started them) and
+// never settle, so start over rather than wait on them forever.
+const STALE_MS = 70000;
 export function invalidateAgenda() { cached = null; fetchedAt = 0; pending = null; generation++; }
 export async function agenda(force = false) {
-  if (pending) return pending;
+  if (pending && Date.now() - pendingAt < STALE_MS) return pending;
   if (!force && cached && Date.now() - fetchedAt < 300000) return cached;
   const currentGeneration = generation;
   const request = (async () => {
@@ -14,6 +18,6 @@ export async function agenda(force = false) {
     if (generation === currentGeneration) { cached = data; fetchedAt = Date.now(); }
     return data;
   })();
-  pending = request;
+  pending = request; pendingAt = Date.now();
   try { return await request; } finally { if (pending === request) pending = null; }
 }
