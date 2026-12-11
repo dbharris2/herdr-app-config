@@ -199,7 +199,7 @@ export default class Changes extends View {
           .child(div().text_size(11).text_color(DIFF_ADD).child(`+${count.add}`))
           .child(div().text_size(11).text_color(DIFF_DELETE).child(`−${count.del}`))
           .when(!this.showTotal && filtered, e => e.child(div().text_size(11).text_color(t.muted).child("*"))))))
-      .child(v_flex().id("changes-list").flex_none().h(Math.min(200, Math.max(44, listHeight))).overflow_y_scrollbar().p(6).border_b(1).border_color(t.border).children(groups.flatMap(group => {
+      .child(v_flex().id("changes-list").flex_none().h(this.error ? 200 : Math.min(200, Math.max(44, listHeight))).overflow_y_scrollbar().p(6).border_b(1).border_color(t.border).children(groups.flatMap(group => {
         const open = groupOpen(group.name), stats = this.totals?.[group.name];
         const header = h_flex().id(`changes-group-${group.name}`).h(28).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer().bg(t.raised).hover(s => s.bg(t.hover))
           .on_click((_e, cx) => { this.sectionOpen[group.name] = !open; cx.notify(); })
@@ -216,7 +216,7 @@ export default class Changes extends View {
           .when(f.add > 0, (e) => e.child(div().flex_none().text_size(11).text_color(DIFF_ADD).child(`+${f.add}`))).when(f.del > 0, (e) => e.child(div().flex_none().text_size(11).text_color(DIFF_DELETE).child(`−${f.del}`)));
         }) : [];
         return [header, ...rows];
-      })).when(!this.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(this.error || (this.loading ? "Loading changes…" : this.root ? "No changes in the working copy" : "No folder")))))
+      })).when(!this.files.length, (e) => e.child(div().p(8).whitespace_normal().text_color(t.dim).child(this.error || (this.loading ? "Loading changes…" : this.root ? "No changes in the working copy" : "No folder")))))
       .when(this.limited, el => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child("Showing the first 1,000 changed files")))
       .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(11)
         .child(list("changes-diff", this.rows.length, (i) => String(i),
