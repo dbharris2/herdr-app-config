@@ -4,7 +4,7 @@
 // and stored in Herdr's shared state, never in this repository.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, spaces, panes, run, notify, theme, settings, shared, setShared, props, home, window, checking } from "herdr";
+import { exec, spaces, panes, run, theme, settings, shared, setShared, props, home, window, checking } from "herdr";
 
 export const RULES = "file-badges.rules";
 export const FOUND = "file-badges.found";
@@ -46,9 +46,8 @@ export default class FileBadges extends View {
   init(_props, cx) {
     this.label = InputState.new({ placeholder: "Label, e.g. staging" });
     this.path = InputState.new({ placeholder: "Path inside the checkout" });
-    this.command = InputState.new({ placeholder: "Start command (optional), run in the checkout" });
-    this.setup = InputState.new({ placeholder: "Set up command (optional), run in a new tab in the checkout" });
-    this.editing = null; this.using = null;
+    this.setup = InputState.new({ placeholder: "Turn on command (optional), run in a new tab in the checkout" });
+    this.editing = null;
     this.confirm = null; this.error = null; this.dockerError = null; this.scanning = false;
     this.roots = []; this.rootsAt = 0;
     // Only the status-bar copy scans: it is always shown, and a panel in a
@@ -131,10 +130,10 @@ export default class FileBadges extends View {
 
   saveRule(cx) {
     const label = this.label.value().trim(), path = this.path.value().trim().replace(/^\.\//, "");
-    const command = this.command.value().trim(), setup = this.setup.value().trim();
+    const setup = this.setup.value().trim();
     if (!label || !path) { this.error = "Enter a label and a path."; cx.notify(); return; }
     if (path.startsWith("/") || path.split("/").includes("..")) { this.error = "Use a path inside the checkout, such as dir/file.yml."; cx.notify(); return; }
-    const rule = { label, path, ...(command ? { command } : {}), ...(setup ? { setup } : {}) };
+    const rule = { label, path, ...(setup ? { setup } : {}) };
     const rules = this.rules().filter((r, i) => i !== this.editing && !(r.label === label && r.path === path));
     rules.splice(this.editing ?? rules.length, 0, rule);
     setShared(RULES, rules);
@@ -146,13 +145,13 @@ export default class FileBadges extends View {
     const r = this.rules()[i];
     this.editing = i;
     this.label.set_value(r.label); this.path.set_value(r.path);
-    this.command.set_value(r.command ?? ""); this.setup.set_value(r.setup ?? "");
+    this.setup.set_value(r.setup ?? "");
     cx.notify();
   }
 
   clearForm() {
     this.editing = null;
-    for (const input of [this.label, this.path, this.command, this.setup]) input.set_value("");
+    for (const input of [this.label, this.path, this.setup]) input.set_value("");
   }
 
   // The person's login shell, so their shell functions work in commands. On macOS
@@ -182,25 +181,6 @@ export default class FileBadges extends View {
     setShared(RULES, rules);
     if (this.editing === i) this.clearForm();
     this.rescan(cx);
-  }
-
-  // Runs the rule's start command in that checkout, then rescans so "In use" follows.
-  start(entry, command, cx) {
-    this.using = entry.file; cx.notify();
-    const name = entry.root.split("/").pop();
-    cx.spawn(async cx => {
-      try {
-        const r = await exec(await this.shell(), ["-c", command], { cwd: entry.root, timeout: 180000 });
-        const tail = (r.stderr.trim() || r.stdout.trim()).split("\n").slice(-3).join("\n");
-        notify(r.code === 0
-          ? { title: `Started ${entry.label} in ${name}`, level: "success" }
-          : { title: `${entry.label}: command failed in ${name}`, body: tail || `Exit code ${r.code}`, level: "error", timeout: 15000 });
-      } catch (e) {
-        notify({ title: `${entry.label}: command failed in ${name}`, body: String(e.message ?? e), level: "error", timeout: 15000 });
-      }
-      this.using = null; cx.notify();
-      this.rescan(cx);
-    });
   }
 
   // The status-bar segment: one pill per label, amber when a container reads
@@ -283,19 +263,14 @@ export default class FileBadges extends View {
     const row = (e) => {
       const key = e.file;
       const rule = rules.find(r => r.label === e.label && r.path === e.path);
-      const command = rule?.command, setup = rule?.setup;
+      const setup = rule?.setup;
       // The file only matters once something reads it, so say how to get there.
       const state = e.live ? status(`In use · ${e.container}`, "live") : status("Not in use", "idle");
-      // In the order a setup goes: write the file, then start what reads it. Only
-      // the next step is primary: Set up where the file is missing, Start where it
-      // isn't in use yet, and nothing on the copy in use.
+      // Turn on is the next step anywhere the copy isn't in use, so it is primary there.
+      // On the copy in use, running it again is a restart, e.g. with a new session.
       const actions = h_flex().flex_none().gap(4).items_center()
-        // Set up again replaces the file, e.g. with a new session when the old one expires.
-        .when(Boolean(setup), el => el.child(div().id(`resetup-${key}`).tooltip(`Run again to replace the file: ${setup}`)
-          .child(button(`resetup-btn-${key}`, "Set up", cx => this.setUp(e, setup, cx)))))
-        .when(Boolean(command), el => el.child(this.using === key
-          ? div().px(8).child(text("Starting…", t.muted, 12))
-          : div().id(`start-${key}`).tooltip(command).child(button(`start-btn-${key}`, "Start", cx => this.start(e, command, cx), e.live ? "secondary" : "primary"))))
+        .when(Boolean(setup), el => el.child(div().id(`resetup-${key}`).tooltip(setup)
+          .child(button(`resetup-btn-${key}`, e.live ? "Restart" : "Turn on", cx => this.setUp(e, setup, cx), e.live ? "secondary" : "primary"))))
         // Deleting the file a container reads turns it off there; elsewhere it clears a leftover copy.
         .child(div().id(`rm-tip-${key}`).tooltip(e.live ? `Delete the file ${e.container} reads` : "Delete this copy of the file")
           .child(button(`rm-${key}`, e.live ? "Turn off" : "Remove", cx => { this.confirm = key; cx.notify(); })));
@@ -318,7 +293,7 @@ export default class FileBadges extends View {
         .child(pill(e.label, "missing"))
         .child(where(e, status("Not set up", "none")))
         .when(Boolean(setup), el => el.child(div().id(`setup-${key}`).flex_none().tooltip(setup)
-          .child(button(`setup-btn-${key}`, "Set up", cx => this.setUp(e, setup, cx), "primary"))));
+          .child(button(`setup-btn-${key}`, "Turn on", cx => this.setUp(e, setup, cx), "primary"))));
     };
     const missing = state.missing ?? [];
 
@@ -341,17 +316,15 @@ export default class FileBadges extends View {
             .child(pill(r.label, "present"))
             .child(v_flex().flex_1().min_w(0)
               .child(div().truncate().text_size(12).text_color(this.editing === i ? t.accent : t.foreground).tooltip(r.path).child(r.path))
-              .when(Boolean(r.command), el => el.child(div().truncate().text_size(11).text_color(t.dim).tooltip(r.command).child(`Start: ${r.command}`)))
-              .when(Boolean(r.setup), el => el.child(div().truncate().text_size(11).text_color(t.dim).tooltip(r.setup).child(`Set up: ${r.setup}`))))
+              .when(Boolean(r.setup), el => el.child(div().truncate().text_size(11).text_color(t.dim).tooltip(r.setup).child(`Turn on: ${r.setup}`))))
             .child(button(`rule-edit-${i}`, "Edit", cx => this.editRule(i, cx)))
             .child(button(`rule-del-${i}`, "Delete", cx => this.removeRule(i, cx)))))
           .child(v_flex().px(4).pt(4).gap(6)
             .child(div().h(30).px(6).rounded(6).border_1().border_color(t.input).child(Input.new(this.label).h_full().text_size(12)))
             .child(div().h(30).px(6).rounded(6).border_1().border_color(t.input).child(Input.new(this.path).h_full().text_size(12)))
-            .child(div().h(30).px(6).rounded(6).border_1().border_color(t.input).child(Input.new(this.command).h_full().text_size(12)))
             .child(div().h(30).px(6).rounded(6).border_1().border_color(t.input).child(Input.new(this.setup).h_full().text_size(12)))
             .child(h_flex().gap(2).items_center()
-              .child(div().flex_1().child(text("Rules stay in Herdr's local state. Commands run in your login shell, in that checkout.", t.dim, 11)))
+              .child(div().flex_1().child(text("Rules stay in Herdr's local state. Turn on opens a tab in that checkout and runs in your login shell.", t.dim, 11)))
               .when(this.editing != null, el => el.child(button("cancel-edit", "Cancel", cx => { this.clearForm(); cx.notify(); })))
               .child(button("save-rule", this.editing != null ? "Save rule" : "Add rule", cx => this.saveRule(cx), "primary"))))));
   }
