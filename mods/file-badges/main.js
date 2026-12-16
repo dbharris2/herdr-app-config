@@ -8,10 +8,13 @@ import { exec, spaces, panes, run, theme, settings, shared, setShared, props, ho
 
 export const RULES = "file-badges.rules";
 export const FOUND = "file-badges.found";
+const WEBSITE_COMMAND = "file-badges.website-command";
 export const NONCE = "file-badges.rescan";
 export const COLOR = "#ffab40";
 
 const SCAN_MS = 10000, ROOTS_MS = 60000;
+const WEBSITE_PORT = "file-badges.website-port";
+const DEFAULT_WEBSITE_PORT = "3000";
 
 // Every checkout of the repo at `folder`: jj workspaces, else git worktrees.
 async function checkouts(folder) {
@@ -27,17 +30,42 @@ async function checkouts(folder) {
 }
 
 // Running containers and the host folders they mount.
-async function containers() {
+async function containers(websitePort) {
   const ps = await exec("docker", ["ps", "-q"], { timeout: 10000 });
   if (ps.code !== 0) throw new Error(ps.stderr.trim() || "docker ps failed");
   const ids = ps.stdout.split("\n").map(s => s.trim()).filter(Boolean);
   if (!ids.length) return [];
-  const r = await exec("docker", ["inspect", "-f", '{{.Name}}{{range .Mounts}}{{"\\t"}}{{.Source}}{{end}}', ...ids], { timeout: 10000 });
+  const format = '{{json .Name}}\t{{json .Mounts}}\t{{json (index .Config.Labels "com.docker.compose.project.working_dir")}}\t{{json .NetworkSettings.Ports}}';
+  const r = await exec("docker", ["inspect", "-f", format, ...ids], { timeout: 10000 });
   if (r.code !== 0) throw new Error(r.stderr.trim() || "docker inspect failed");
-  return r.stdout.split("\n").filter(Boolean).map(line => {
-    const [name, ...mounts] = line.split("\t");
-    return { name: name.replace(/^\//, ""), mounts: mounts.map(m => m.replace(/\/+$/, "")).filter(Boolean) };
+  return r.stdout.trim().split("\n").map(line => {
+    const [name, mounts, workingDir, ports] = line.split("\t").map(field => JSON.parse(field));
+    return {
+      name: name.replace(/^\//, ""),
+      mounts: mounts.map(m => m.Source?.replace(/\/+$/, "")).filter(Boolean),
+      workingDir,
+      publishesWebsite: Object.entries(ports ?? {}).some(([port, bindings]) =>
+        port.endsWith("/tcp") && bindings?.some(b =>
+          b.HostPort === websitePort && ["", "0.0.0.0", "::", "127.0.0.1", "::1"].includes(b.HostIp))),
+    };
   });
+}
+
+function checkoutFor(path, roots) {
+  return roots.filter(root => path === root || path?.startsWith(root + "/"))
+    .sort((a, b) => b.length - a.length)[0];
+}
+
+async function localWebsite(roots, websitePort) {
+  const listener = await exec("/usr/sbin/lsof", ["-nP", "-a", `-iTCP:${websitePort}`, "-sTCP:LISTEN", "-Fp"], { timeout: 5000 });
+  // lsof exits 1 when it finds nothing.
+  if (listener.code === 1 && !listener.stdout && !listener.stderr) return [];
+  if (listener.code !== 0) throw new Error("Could not inspect the local listener.");
+  const pids = listener.stdout.split("\n").filter(line => /^p\d+$/.test(line)).map(line => line.slice(1));
+  if (!pids.length) return [];
+  const cwd = await exec("/usr/sbin/lsof", ["-a", "-p", pids.join(","), "-d", "cwd", "-Fn"], { timeout: 5000 });
+  const paths = cwd.stdout.split("\n").filter(line => line.startsWith("n/"));
+  return paths.length ? paths.map(line => checkoutFor(line.slice(1), roots) ?? null) : [null];
 }
 
 const tilde = p => { const h = home().replace(/\/$/, ""); return p === h ? "~" : p.startsWith(h + "/") ? "~" + p.slice(h.length) : p; };
@@ -47,6 +75,11 @@ export default class FileBadges extends View {
     this.label = InputState.new({ placeholder: "Label, e.g. staging" });
     this.path = InputState.new({ placeholder: "Path inside the checkout" });
     this.setup = InputState.new({ placeholder: "Turn on command (optional), run in a new tab in the checkout" });
+    this.websiteCommand = InputState.new({ placeholder: "Dev command, e.g. npm run dev" });
+    this.websiteCommand.set_value(shared(WEBSITE_COMMAND) ?? "");
+    this.websitePort = InputState.new({ placeholder: DEFAULT_WEBSITE_PORT });
+    this.websitePort.set_value(shared(WEBSITE_PORT) ?? DEFAULT_WEBSITE_PORT);
+    this.websiteCommandFeedback = null;
     this.editing = null;
     this.confirm = null; this.error = null; this.dockerError = null; this.scanning = false;
     this.roots = []; this.rootsAt = 0;
@@ -104,19 +137,32 @@ export default class FileBadges extends View {
         const found = candidates.filter(c => present.has(c.file));
         const missing = candidates.filter(c => !present.has(c.file) && present.has(c.dir))
           .map(c => ({ label: c.label, path: c.rel, root: c.root, file: c.file }));
+        const websitePort = shared(WEBSITE_PORT) ?? DEFAULT_WEBSITE_PORT;
         let running = [];
         this.dockerError = null;
-        if (found.length) {
-          try { running = await containers(); }
-          catch (e) { this.dockerError = String(e.message ?? e).split("\n")[0]; }
-        }
+        try { running = await containers(websitePort); }
+        catch (e) { this.dockerError = String(e.message ?? e).split("\n")[0]; }
+        let website = [];
+        let websiteError = null;
+        try {
+          const published = running.filter(container => container.publishesWebsite);
+          if (published.length) {
+            website = published.map(container => {
+              const mounted = [...new Set(container.mounts.map(path => checkoutFor(path, this.roots)).filter(Boolean))];
+              return checkoutFor(container.workingDir, this.roots) ?? (mounted.length === 1 ? mounted[0] : null);
+            });
+          } else {
+            website = await localWebsite(this.roots, websitePort);
+          }
+        } catch (e) { websiteError = String(e.message ?? e); }
+        website = [...new Set(website)].sort();
         // A container reads the file when it mounts a folder holding it. Mounts of a
         // whole checkout are left out: that's the code, not the config being served.
         const result = found.map(c => {
           const by = running.find(k => k.mounts.some(m => m !== c.root && c.file.startsWith(m + "/")));
           return { label: c.label, path: c.rel, root: c.root, file: c.file, live: Boolean(by), container: by?.name ?? null };
         });
-        const value = { found: result, missing, docker: this.dockerError, at: Date.now() };
+        const value = { found: result, missing, website, websitePort, websiteError, docker: this.dockerError, at: Date.now() };
         const prev = shared(FOUND);
         if (JSON.stringify({ ...prev, at: 0 }) !== JSON.stringify({ ...value, at: 0 })) setShared(FOUND, value);
         this.error = null;
@@ -176,6 +222,24 @@ export default class FileBadges extends View {
     });
   }
 
+  devTabName(root) {
+    return `Dev · ${tilde(root)}`;
+  }
+
+  startDev(root, command, cx) {
+    if (this.startingDev) return;
+    this.startingDev = true;
+    cx.spawn(async cx => {
+      try {
+        const sh = await this.shell();
+        run("tab.new", { name: this.devTabName(root), folder: root, argv: [sh, "-i", "-c", command] });
+      } finally {
+        this.startingDev = false;
+        cx.notify();
+      }
+    });
+  }
+
   removeRule(i, cx) {
     const rules = this.rules(); rules.splice(i, 1);
     setShared(RULES, rules);
@@ -183,12 +247,18 @@ export default class FileBadges extends View {
     this.rescan(cx);
   }
 
+  websiteLabel(roots) {
+    return roots.map(root => root?.split("/").pop() ?? "Unknown checkout").join(", ");
+  }
+
   // The status-bar segment: one pill per label, amber when a container reads
   // one of its files. Clicking opens the panel.
   renderStatus(cx) {
     if (!checking() && this.nonce !== shared(NONCE)) { this.nonce = shared(NONCE); this.scan(cx, true); }
     const t = theme();
-    const found = shared(FOUND)?.found ?? [];
+    const state = shared(FOUND);
+    const found = state?.found ?? [];
+    const website = state?.website ?? [];
     const labels = [...new Set(found.map(f => f.label))].map(label => {
       const files = found.filter(f => f.label === label), live = files.find(f => f.live);
       const name = f => f.root.split("/").pop();
@@ -199,12 +269,17 @@ export default class FileBadges extends View {
     // and resizes its layout block to match, so nothing leaves a gap beside it.
     const content = h_flex().id("file-badges-content").flex_none().h_full().pl(2).pr(14).gap(6).items_center()
       .on_size_change((size, cx) => this.fit(size.width, cx))
-      .when(!found.length, el => el.child(svg("mods/workspace-chrome/layers.svg").size(13).text_color(t.dim)))
+      .when(website.length > 0, el => el.child(div().flex_none().px(6).rounded(4).font_semibold()
+        .bg(t.raised).text_color(t.foreground).child(`${state?.websitePort ?? DEFAULT_WEBSITE_PORT} · ${this.websiteLabel(website)}`)))
+      .when(!found.length && !website.length, el => el.child(svg("mods/workspace-chrome/layers.svg").size(13).text_color(t.dim)))
       .children(labels.map(l => div().flex_none().px(6).rounded(4).font_semibold()
         .bg(l.live ? COLOR : t.raised).text_color(l.live ? "#1a1a1a" : t.muted).child(l.text)));
     return h_flex().id("file-badges-status").size_full().overflow_hidden().justify_end()
       .bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).on_click(open)
-      .tooltip(found.length ? found.map(f => `${f.label}: ${tilde(f.root)}${f.live ? ` (in use by ${f.container})` : ""}`).join("\n") : "File badges")
+      .tooltip([
+        ...website.map(root => `localhost:${state?.websitePort ?? DEFAULT_WEBSITE_PORT} · ${root ? tilde(root) : "Unknown checkout"}`),
+        ...found.map(f => `${f.label}: ${tilde(f.root)}${f.live ? ` (in use by ${f.container})` : ""}`),
+      ].join("\n") || "File badges")
       .child(content);
   }
 
@@ -233,6 +308,10 @@ export default class FileBadges extends View {
     const rules = this.rules();
     const state = shared(FOUND) ?? { found: [] };
     const found = state.found ?? [];
+    const missing = state.missing ?? [];
+    const website = state.website ?? [];
+    const endpoint = `localhost:${state?.websitePort ?? DEFAULT_WEBSITE_PORT}`;
+    const websiteOnly = website.filter(root => root && ![...found, ...missing].some(e => e.root === root));
     const text = (s, c = t.muted, size = 12) => div().text_size(size).text_color(c).child(s);
     // Three kinds of thing, each with its own look so none passes for another:
     // - Pill: what the rule is called, on the left, never clickable. Its fill is the
@@ -246,6 +325,14 @@ export default class FileBadges extends View {
       if (kind === "danger") return el.border_color(t.blocked).text_color(t.blocked).hover(s => s.bg(t.hover));
       return el.border_color(t.border).text_color(t.foreground).hover(s => s.bg(t.hover));
     };
+    const websiteCommand = shared(WEBSITE_COMMAND);
+    const localTabs = spaces().filter(s => !s.machine).flatMap(s => s.tabs);
+    const devButton = e => {
+      const tab = localTabs.find(tab => tab.name === this.devTabName(e.root));
+      if (tab) return button(`dev-stop-${e.file}`, "Stop Dev", () => run("tab.close", { id: tab.id }));
+      if (websiteCommand) return button(`dev-start-${e.file}`, "Dev", cx => this.startDev(e.root, websiteCommand, cx));
+      return div();
+    };
     const pill = (label, state) => {
       const el = div().flex_none().px(6).py(1).rounded(4).border_1().text_size(11).font_semibold().child(label);
       if (state === "live") return el.bg(COLOR).border_color(COLOR).text_color("#1a1a1a");
@@ -258,7 +345,8 @@ export default class FileBadges extends View {
     // Name on top, status under it; the full path is on the name's tooltip.
     const where = (e, s) => v_flex().flex_1().min_w(0).gap(2)
       .child(div().id(`name-${e.file}`).text_size(12).truncate().text_color(t.foreground).tooltip(tilde(e.file)).child(e.root.split("/").pop()))
-      .child(s);
+      .child(s)
+      .when(website.includes(e.root), el => el.child(text(endpoint, t.foreground, 11)));
 
     const row = (e) => {
       const key = e.file;
@@ -269,11 +357,12 @@ export default class FileBadges extends View {
       // Turn on is the next step anywhere the copy isn't in use, so it is primary there.
       // On the copy in use, running it again is a restart, e.g. with a new session.
       const actions = h_flex().flex_none().gap(4).items_center()
+        .child(devButton(e))
         .when(Boolean(setup), el => el.child(div().id(`resetup-${key}`).tooltip(setup)
-          .child(button(`resetup-btn-${key}`, e.live ? "Restart" : "Turn on", cx => this.setUp(e, setup, cx), e.live ? "secondary" : "primary"))))
+          .child(button(`resetup-btn-${key}`, e.live ? `Restart ${e.label}` : `Enable ${e.label}`, cx => this.setUp(e, setup, cx), e.live ? "secondary" : "primary"))))
         // Deleting the file a container reads turns it off there; elsewhere it clears a leftover copy.
         .child(div().id(`rm-tip-${key}`).tooltip(e.live ? `Delete the file ${e.container} reads` : "Delete this copy of the file")
-          .child(button(`rm-${key}`, e.live ? "Turn off" : "Remove", cx => { this.confirm = key; cx.notify(); })));
+          .child(button(`rm-${key}`, e.live ? `Disable ${e.label}` : "Remove", cx => { this.confirm = key; cx.notify(); })));
       return h_flex().id(`found-${key}`).px(8).py(6).gap(8).items_center().rounded(6).hover(s => s.bg(t.hover))
         .child(pill(e.label, e.live ? "live" : "present"))
         .child(where(e, state))
@@ -292,11 +381,11 @@ export default class FileBadges extends View {
       return h_flex().id(`missing-${key}`).px(8).py(6).gap(8).items_center().rounded(6).hover(s => s.bg(t.hover))
         .child(pill(e.label, "missing"))
         .child(where(e, status("Not set up", "none")))
-        .when(Boolean(setup), el => el.child(div().id(`setup-${key}`).flex_none().tooltip(setup)
-          .child(button(`setup-btn-${key}`, "Turn on", cx => this.setUp(e, setup, cx), "primary"))));
+        .child(h_flex().flex_none().gap(4).items_center()
+          .child(devButton(e))
+          .when(Boolean(setup), el => el.child(div().id(`setup-${key}`).tooltip(setup)
+            .child(button(`setup-btn-${key}`, `Enable ${e.label}`, cx => this.setUp(e, setup, cx), "primary")))));
     };
-    const missing = state.missing ?? [];
-
     return v_flex().size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground)
       .child(h_flex().h(38).px(12).flex_none().items_center().justify_between().border_b(1).border_color(t.border)
         .child(div().font_semibold().text_size(13).child("File badges"))
@@ -306,10 +395,44 @@ export default class FileBadges extends View {
         .child(v_flex().gap(2)
           .child(div().px(4).pb(2).text_size(11).font_medium().text_color(t.dim).child("CHECKOUTS"))
           .when(!rules.length, el => el.child(div().px(4).child(text("Add a rule below to start looking."))))
-          .when(rules.length > 0 && !found.length && !missing.length, el => el.child(div().px(4).child(text("No open repo has these folders."))))
+          .when(rules.length > 0 && !found.length && !missing.length && !websiteOnly.length, el => el.child(div().px(4).child(text("No open repo has these folders."))))
           .children(found.map(row))
           .children(missing.map(missingRow))
+          .children(websiteOnly.map(root => h_flex().px(8).py(6).gap(8).items_center()
+            .child(where({ root, file: root }, text("Serving website", t.muted, 11)))
+            .child(devButton({ root, file: root }))))
+          .when(website.includes(null), el => el.child(div().px(4).child(text(`${endpoint} · Unknown checkout`))))
+          .when(Boolean(state.websiteError), el => el.child(div().px(4).child(text(`${endpoint} · ${state.websiteError}`))))
           .when(Boolean(state.docker), el => el.child(div().px(4).pt(4).child(text(`Can't tell which copy is in use: ${state.docker}`, t.dim, 11)))))
+        .child(v_flex().px(4).gap(4)
+          .child(h_flex().gap(6).items_end()
+            .child(v_flex().flex_1().min_w(0).gap(4)
+              .child(text("Dev command"))
+              .child(div().h(30).px(6).rounded(6).border_1().border_color(t.input)
+                .child(Input.new(this.websiteCommand).h_full().text_size(12))))
+            .child(v_flex().w(64).gap(4)
+              .child(text("Port"))
+              .child(div().h(30).px(6).rounded(6).border_1().border_color(t.input)
+                .child(Input.new(this.websitePort).h_full().text_size(12))))
+            .child(button("save-website-command", "Save", cx => {
+              const command = this.websiteCommand.value().trim();
+              const input = this.websitePort.value().trim() || DEFAULT_WEBSITE_PORT;
+              if (!/^\d+$/.test(input) || Number(input) < 1 || Number(input) > 65535) {
+                this.websiteCommandFeedback = "Enter a port from 1 to 65535.";
+                cx.notify();
+                return;
+              }
+              const port = String(Number(input));
+              setShared(WEBSITE_COMMAND, command);
+              setShared(WEBSITE_PORT, port);
+              this.websitePort.set_value(port);
+              this.websiteCommand.set_value(command);
+              this.websiteCommandFeedback = command ? "Website settings saved." : "Port saved. Dev command cleared.";
+              this.rescan(cx);
+              cx.notify();
+            })))
+          .when(Boolean(this.websiteCommandFeedback),
+            el => el.child(text(this.websiteCommandFeedback, t.muted, 11))))
         .child(v_flex().gap(4)
           .child(div().px(4).pb(2).text_size(11).font_medium().text_color(t.dim).child("RULES"))
           .children(rules.map((r, i) => h_flex().id(`rule-${i}`).px(4).gap(8).items_center()
