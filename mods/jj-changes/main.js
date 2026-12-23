@@ -129,7 +129,7 @@ export default class Changes extends View {
   async load(path, context) {
     const file = this.files.find((f) => f.path === path), root = this.root, on = this.on;
     if (!file) return;
-    const r = await exec("jj", ["--color=never", "diff", "--git", "--", path], { cwd: root, on });
+    const r = await exec("jj", ["--color=never", "diff", "--git", "--", JSON.stringify(path)], { cwd: root, on });
     if (r.code !== 0) throw new Error(r.stderr);
     const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
     const lines = first < 0 ? ["No text diff available"] : all.slice(first);
